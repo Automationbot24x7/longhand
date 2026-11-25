@@ -444,7 +444,7 @@ function SlipView({ slip }: { slip: Slip }) {
       {step && <p className="verdict checking">{step}</p>}
       {result && (
         <p className={result.ok ? "verdict genuine" : "verdict refused"}>
-          {result.text} {result.hash && <a href={explorerTx(result.hash)} target="_blank" rel="noreferrer">View the transaction</a>}
+          {result.text} {result.hash && <><a href={explorerTx(result.hash)} target="_blank" rel="noreferrer">View the transaction</a> <span className="muted">(set the explorer to Testnet)</span></>}
         </p>
       )}
 
