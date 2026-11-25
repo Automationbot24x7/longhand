@@ -1,0 +1,8 @@
+name = "longhand-press"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ALLOWED_ORIGINS = "https://automationbot24x7.github.io"
+# OFFICE_MNEMONIC is a secret: `wrangler secret put OFFICE_MNEMONIC` (testnet-only account).

@@ -58,10 +58,10 @@ export async function signText(account: Account, text: string): Promise<WrittenS
   return { pq: b64ToHex(pqB64), classical: typeof clB64 === "string" ? b64ToHex(clB64) : null, raw: res };
 }
 
-export async function broadcast(messages: { typeUrl: string; value: Uint8Array }[], memo = "Longhand") {
+export async function broadcast(messages: { typeUrl: string; value: Uint8Array }[], memo = "Longhand", gasLimit = 400_000) {
   const q = provider();
   if (!q) throw new Error("QoreX is not installed in this browser.");
-  const res = await q.signAndBroadcast({ chainId: CHAIN_ID, messages, memo, gasLimit: 2_800_000 });
+  const res = await q.signAndBroadcast({ chainId: CHAIN_ID, messages, memo, gasLimit });
   if (res.code && res.code !== 0) {
     throw new Error(`The chain refused the transaction (code ${res.code}). ${res.rawLog ?? res.log ?? ""}`.trim());
   }

@@ -7,15 +7,18 @@ import {
   MAX_NOTE_BYTES,
   ML_DSA_87_SIGNATURE_BYTES,
   alreadyPressed,
+  askPress,
   autographText,
   b64ToHex,
   checkOnChain,
   explorerBlock,
   explorerTx,
+  fingerprint,
   hexToB64url,
   keyStatus,
   noteBytes,
-  pressMessage,
+  office,
+  postageMessage,
   readBook,
   short,
   toEvm,
@@ -121,13 +124,24 @@ function Verdict({ state }: { state: "idle" | "checking" | "genuine" | "refused"
   return <p className={`verdict ${state}`}>{text}</p>;
 }
 
+// One wallet connection for the whole app, so moving between pages keeps it.
+let sharedAccount: Account | null = null;
+const accountListeners = new Set<(a: Account | null) => void>();
+
 function useAccount() {
-  const [acct, setAcct] = useState<Account | null>(null);
+  const [acct, setAcct] = useState<Account | null>(sharedAccount);
   const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    accountListeners.add(setAcct);
+    return () => {
+      accountListeners.delete(setAcct);
+    };
+  }, []);
   async function doConnect() {
     setErr(null);
     try {
-      setAcct(await connect());
+      sharedAccount = await connect();
+      accountListeners.forEach((f) => f(sharedAccount));
     } catch (e) {
       setErr((e as Error).message);
     }
@@ -196,7 +210,8 @@ function Home() {
         <ol>
           <li><b>The text.</b> The book contract builds one short dedication that names the signer, the recipient, the book and a serial. QoreX shows exactly that text.</li>
           <li><b>The hand.</b> QoreX signs it with the account's ML-DSA-87 key (and its classical key). Nothing is sent yet, and nothing costs a fee.</li>
-          <li><b>The press.</b> Anyone can press the signed autograph into the book with one hybrid-signed QoreX transaction. The contract reads the signer's registered key with <code>pqcKeyStatus</code> and checks the signature with <code>pqcVerify</code>.</li>
+          <li><b>The post.</b> The signer or the recipient pays a little test-QOR postage with an ordinary QoreX send, hybrid-signed, with the autograph's fingerprint in the memo. The press office checks the postage on chain and presses the autograph into the book with its own hybrid-signed transaction.</li>
+          <li><b>The book.</b> On every press the contract reads the signer's registered key with <code>pqcKeyStatus</code> and checks the signature with <code>pqcVerify</code>, so not even the press office can forge an autograph.</li>
           <li><b>The refusal.</b> A different key, one changed letter, another recipient, another book or a second press of the same autograph: the chain says no.</li>
         </ol>
       </section>
@@ -255,7 +270,6 @@ function Write({ hash }: { hash: string }) {
   const [keyOk, setKeyOk] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [slip, setSlip] = useState<Slip | null>(null);
 
   const recipient = useMemo(() => {
     try {
@@ -293,16 +307,13 @@ function Write({ hash }: { hash: string }) {
       const s: Slip = { s: account.acct.evm, r: recipient, n: note, k: serial.toString(), p: sig.pq, c: sig.classical };
       const ok = await checkOnChain(s.s, s.r, s.n, BigInt(s.k), s.p);
       if (!ok) throw new Error("QoreX signed, but the chain does not accept this signature for your registered key.");
-      setSlip(s);
+      // The slip lives in the URL, so a reload or a shared link never loses it.
+      go(`#/slip/${encodeSlip(s)}`);
     } catch (e) {
       setErr((e as Error).message);
     } finally {
       setBusy(false);
     }
-  }
-
-  if (slip) {
-    return <SlipView slip={slip} fresh />;
   }
 
   return (
@@ -339,7 +350,7 @@ function Write({ hash }: { hash: string }) {
   );
 }
 
-function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
+function SlipView({ slip }: { slip: Slip }) {
   const account = useAccount();
   const [state, setState] = useState<"idle" | "checking" | "genuine" | "refused" | "error">("checking");
   const [pressedAlready, setPressedAlready] = useState<boolean | null>(null);
@@ -347,6 +358,7 @@ function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string; hash?: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [step, setStep] = useState<string | null>(null);
 
   const note = forged?.n ?? slip.n;
   const pq = forged?.p ?? slip.p;
@@ -377,20 +389,35 @@ function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
     setBusy(true);
     setResult(null);
     try {
-      const m = pressMessage(account.acct.qor, { signer: slip.s, recipient: slip.r, note, serial: BigInt(slip.k), pq });
-      const res = await broadcast([m]);
-      setResult({ ok: true, text: "Pressed into the book.", hash: res.txHash });
+      if (forged) {
+        // The chain already said no; the press office asks the chain again and refuses too.
+        const r = await askPress({ signer: slip.s, recipient: slip.r, note, serial: slip.k, pq, postageTx: "0".repeat(64) });
+        setResult({ ok: false, text: r.error ?? "Refused." });
+        return;
+      }
+      const me = account.acct.evm.toLowerCase();
+      if (me !== slip.s.toLowerCase() && me !== slip.r.toLowerCase()) {
+        throw new Error("Postage is paid by the signer or the recipient. Connect one of their wallets.");
+      }
+      const [{ office: officeQor, postageUqor }, fp] = await Promise.all([office(), fingerprint(slip.s, slip.r, slip.n, BigInt(slip.k))]);
+      setStep(`Paying ${Number(postageUqor) / 1e6} test QOR postage in QoreX…`);
+      const paid = await broadcast([postageMessage(account.acct.qor, officeQor, postageUqor)], `longhand:${fp}`);
+      setStep("Postage paid. The press office is checking it on chain and pressing…");
+      const r = await askPress({ signer: slip.s, recipient: slip.r, note, serial: slip.k, pq, postageTx: paid.txHash });
+      if (!r.ok) throw new Error(r.error ?? "The press office refused.");
+      setResult({ ok: true, text: `Pressed into the book as No. ${BigInt(r.total ?? "1") - 1n}.`, hash: r.pressTx });
       setPressedAlready(true);
     } catch (e) {
       setResult({ ok: false, text: (e as Error).message });
     } finally {
+      setStep(null);
       setBusy(false);
     }
   }
 
   return (
     <section className="page">
-      <h1>{fresh ? "Signed." : "An autograph slip"}</h1>
+      <h1>A signed autograph</h1>
       <p className="lede">
         “{note}” <span className="muted">from <Who a={slip.s} /> to <Who a={slip.r} /></span>
       </p>
@@ -403,7 +430,7 @@ function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
           <p className="muted">This autograph is already in the book.</p>
         ) : account.acct ? (
           <button className="primary" disabled={busy} onClick={press}>
-            {busy ? "Waiting for QoreX…" : forged ? "Try to press the forgery" : "Press into the book"}
+            {busy ? "Working…" : forged ? "Try to press the forgery" : "Pay postage and press"}
           </button>
         ) : (
           <ConnectBar {...account} />
@@ -414,6 +441,7 @@ function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
           </button>
         )}
       </div>
+      {step && <p className="verdict checking">{step}</p>}
       {result && (
         <p className={result.ok ? "verdict genuine" : "verdict refused"}>
           {result.text} {result.hash && <a href={explorerTx(result.hash)} target="_blank" rel="noreferrer">View the transaction</a>}
@@ -422,7 +450,7 @@ function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
 
       <details className="lab">
         <summary>Forgery lab</summary>
-        <p>Change the autograph and ask the chain again. Pressing a forgery sends a real transaction that the chain refuses.</p>
+        <p>Change the autograph and ask the chain again. Then try to press it: the press office asks the chain too, and refuses before any postage is taken.</p>
         <div className="actions">
           <button onClick={forgeLetter}>Change one letter</button>
           <button onClick={forgeByte}>Flip one signature byte</button>

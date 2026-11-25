@@ -76,6 +76,37 @@ export async function checkOnChain(signer: Hex, recipient: Hex, note: string, se
   })) as boolean;
 }
 
+/** keccak256 of the signed bytes: the autograph's fingerprint, written in the postage memo. */
+export async function fingerprint(signer: Hex, recipient: Hex, note: string, serial: bigint): Promise<Hex> {
+  const bytes = (await client.readContract({
+    address: BOOK,
+    abi,
+    functionName: "signBytes",
+    args: [signer, recipient, note, serial],
+  })) as Hex;
+  return keccak256(bytes);
+}
+
+export const RELAY_URL: string = (import.meta.env.VITE_RELAY_URL as string | undefined) ?? "http://localhost:8799";
+
+export async function office(): Promise<{ office: string; postageUqor: string }> {
+  const r = await fetch(`${RELAY_URL}/office`);
+  if (!r.ok) throw new Error("The press office is not answering.");
+  return r.json();
+}
+
+/** The postage: an ordinary bank send QoreX can show in full, hybrid-signed, with the fingerprint as memo. */
+export function postageMessage(fromQor: string, officeQor: string, uqor: string) {
+  const m = msg.bank.send({ fromAddress: fromQor, toAddress: officeQor, amount: [{ denom: "uqor", amount: uqor }] });
+  return { typeUrl: m.typeUrl, value: qorechainRegistry().encode(m) };
+}
+
+export async function askPress(body: { signer: Hex; recipient: Hex; note: string; serial: string; pq: Hex; postageTx: string }) {
+  const r = await fetch(`${RELAY_URL}/press`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ ok: false, error: `Press office error ${r.status}` }));
+  return j as { ok: boolean; error?: string; pressTx?: string; total?: string };
+}
+
 export async function alreadyPressed(signer: Hex, recipient: Hex, note: string, serial: bigint): Promise<boolean> {
   const bytes = (await client.readContract({
     address: BOOK,
