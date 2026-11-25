@@ -24,8 +24,11 @@ interface IQorePQC {
 /// the book: this contract rebuilds the exact text, looks up the signer's
 /// ML-DSA-87 key as registered on chain, and checks the signature with the
 /// pqcVerify precompile. A forged, altered or replayed autograph is refused.
-/// The full 4,627-byte signature is kept in the event log, so the app can
-/// draw it and anyone can re-check it later with {check}.
+/// The full 4,627-byte signature is kept on chain as the code of a small data
+/// contract (one CREATE per autograph), so the app can draw it and anyone can
+/// re-check it later with {check}. Event logs are not enough: logs emitted by
+/// a call that arrives from the native lane (MsgCrossVMCall, the path the QoreX
+/// wallet uses) are not served by the EVM JSON-RPC.
 contract Longhand {
     IQorePQC internal constant PQC_VERIFY = IQorePQC(0x0000000000000000000000000000000000000a01);
     IQorePQC internal constant PQC_KEY_STATUS = IQorePQC(0x0000000000000000000000000000000000000a02);
@@ -42,6 +45,7 @@ contract Longhand {
         uint64 serial;
         uint64 blockNumber;
         bytes32 signatureHash;
+        address signatureData;
         string note;
     }
 
@@ -71,6 +75,7 @@ contract Longhand {
     error BadSignatureLength(uint256 length);
     error AlreadyPressed();
     error NotInTheirHand();
+    error StoreFailed();
 
     constructor(string memory chainId_) {
         chainIdText = chainId_;
@@ -103,6 +108,7 @@ contract Longhand {
                 serial: serial,
                 blockNumber: uint64(block.number),
                 signatureHash: keccak256(pqSignature),
+                signatureData: _store(pqSignature),
                 note: note
             })
         );
@@ -167,6 +173,17 @@ contract Longhand {
         return _book[id];
     }
 
+    /// @notice The full ML-DSA-87 signature of an autograph, read back from its data contract.
+    function signatureOf(uint256 id) external view returns (bytes memory out) {
+        address data = _book[id].signatureData;
+        uint256 size = data.code.length;
+        if (size <= 1) return out;
+        out = new bytes(size - 1);
+        assembly {
+            extcodecopy(data, add(out, 32), 1, sub(size, 1))
+        }
+    }
+
     function receivedBy(address account) external view returns (uint256[] memory) {
         return _received[account];
     }
@@ -183,6 +200,20 @@ contract Longhand {
         if (!registered) revert NoPostQuantumKey(signer);
         if (algorithmId != ML_DSA_87) revert UnsupportedAlgorithm(algorithmId);
         if (!PQC_VERIFY.pqcVerify(pubkey, pqSignature, signed)) revert NotInTheirHand();
+    }
+
+    /// @dev Deploys `data` as contract code behind a leading STOP byte, so the
+    /// data contract can never be called. Init code (12 bytes):
+    /// PUSH2 size, DUP1, PUSH1 12, PUSH1 0, CODECOPY, PUSH1 0, RETURN.
+    function _store(bytes calldata data) internal returns (address ptr) {
+        uint256 size = data.length + 1;
+        bytes memory init = abi.encodePacked(
+            hex"61", uint16(size), hex"80600c6000396000f3", hex"00", data
+        );
+        assembly {
+            ptr := create(0, add(init, 32), mload(init))
+        }
+        if (ptr == address(0)) revert StoreFailed();
     }
 
     function _genuine(address signer, bytes memory signed, bytes calldata pqSignature) internal view returns (bool) {

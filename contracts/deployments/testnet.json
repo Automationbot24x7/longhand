@@ -1,9 +1,9 @@
 {
   "network": "qorechain-diana",
   "evmChainId": 9800,
-  "Longhand": "0x3570fccfa0242e36f36463e29b3523b4518525b6",
-  "deployTx": "0x66985b137ccb56bca306067357db7e2a4895fd666b0eeea9c12dca1f040e8f1a",
+  "Longhand": "0xd4c62baf1c4873aef8937d5a4a792bb43df04adb",
+  "deployTx": "0xe54a0a6d1b36662b964d34344add62bfe48f58c4f635204cac05cd901991f2f1",
   "deployer": "0xa3a67aC2d9aB4804Caa58f3973f2d375be11baaE",
-  "block": 10682749,
-  "deployedAt": "2026-11-24T18:38:40.521Z"
+  "block": 10733581,
+  "deployedAt": "2026-11-25T14:47:37.097Z"
 }

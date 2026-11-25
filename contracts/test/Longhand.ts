@@ -79,6 +79,7 @@ describe("Longhand", async () => {
     assert.equal(entry.signer, getAddress(alice.account.address));
     assert.equal(entry.recipient, getAddress(bob.account.address));
     assert.equal(entry.note, note);
+    assert.equal(await book.read.signatureOf([0n]), sig);
     assert.deepEqual(await book.read.receivedBy([bob.account.address]), [0n]);
     assert.deepEqual(await book.read.givenBy([alice.account.address]), [0n]);
     assert.equal(await book.read.total(), 1n);

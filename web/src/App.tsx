@@ -1,134 +1,531 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { Hex } from "viem";
 
-import { createClient, type QoreChainClient } from "@qorechain/sdk";
+import {
+  BOOK,
+  CLASSICAL_SIGNATURE_BYTES,
+  MAX_NOTE_BYTES,
+  ML_DSA_87_SIGNATURE_BYTES,
+  alreadyPressed,
+  autographText,
+  b64ToHex,
+  checkOnChain,
+  explorerBlock,
+  explorerTx,
+  hexToB64url,
+  keyStatus,
+  noteBytes,
+  pressMessage,
+  readBook,
+  short,
+  toEvm,
+  toQor,
+  type Autograph,
+} from "./lib/chain";
+import { broadcast, connect, hasQorex, signText, type Account } from "./lib/qorex";
+import { inkStrokes } from "./lib/ink";
 
-// Endpoints come from Vite env vars (VITE_-prefixed), with localhost defaults so
-// the app runs out of the box against a local node. Override in `.env`.
-const REST_URL = import.meta.env.VITE_QORE_REST_URL ?? "/lcd";
-const EVM_RPC_URL =
-  import.meta.env.VITE_QORE_EVM_RPC_URL ?? "http://localhost:8545";
+// ------------------------------------------------------------------ routing
 
-interface Balance {
-  denom: string;
-  amount: string;
+function useRoute(): string {
+  const [hash, setHash] = useState(window.location.hash || "#/");
+  useEffect(() => {
+    const on = () => setHash(window.location.hash || "#/");
+    window.addEventListener("hashchange", on);
+    return () => window.removeEventListener("hashchange", on);
+  }, []);
+  return hash;
 }
 
-export function App(): JSX.Element {
-  // One client for the app's lifetime.
-  const client: QoreChainClient = useMemo(
-    () =>
-      createClient({
-        network: "testnet",
-        endpoints: { rest: REST_URL, evmRpc: EVM_RPC_URL },
-      }),
-    [],
+function go(path: string) {
+  window.location.hash = path;
+  window.scrollTo(0, 0);
+}
+
+function params(hash: string): URLSearchParams {
+  const q = hash.indexOf("?");
+  return new URLSearchParams(q >= 0 ? hash.slice(q + 1) : "");
+}
+
+// ------------------------------------------------------------------ slip codec
+
+type Slip = { s: Hex; r: Hex; n: string; k: string; p: Hex; c?: Hex | null };
+
+function encodeSlip(x: Slip): string {
+  const json = JSON.stringify({ s: x.s, r: x.r, n: x.n, k: x.k, p: hexToB64url(x.p), c: x.c ? hexToB64url(x.c) : undefined });
+  return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodeSlip(code: string): Slip {
+  const json = decodeURIComponent(escape(atob(code.replace(/-/g, "+").replace(/_/g, "/"))));
+  const o = JSON.parse(json);
+  return { s: o.s, r: o.r, n: o.n, k: o.k, p: b64ToHex(o.p), c: o.c ? b64ToHex(o.c) : null };
+}
+
+// ------------------------------------------------------------------ ink
+
+function Ink({ sig, width, height, step, className }: { sig: Hex; width: number; height: number; step?: number; className?: string }) {
+  const strokes = useMemo(() => inkStrokes(sig, { width, height, step }), [sig, width, height, step]);
+  return (
+    <svg className={className ?? "ink"} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Signature drawn from its bytes">
+      {strokes.map((s, i) => (
+        <path key={i} d={s.d} strokeWidth={s.w} />
+      ))}
+    </svg>
   );
+}
 
-  const [address, setAddress] = useState("");
-  const [balances, setBalances] = useState<Balance[] | null>(null);
-  const [tokenomics, setTokenomics] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+/** Both signatures at the same scale per byte, so the lengths are honest. */
+function Compare({ classical, pq }: { classical: Hex | null; pq: Hex }) {
+  const W = 960;
+  const step = (W - 24) / ML_DSA_87_SIGNATURE_BYTES;
+  const classicalLen = classical ? (classical.length - 2) / 2 : CLASSICAL_SIGNATURE_BYTES;
+  return (
+    <div className="compare">
+      {classical && (
+        <div className="row">
+          <div className="label">
+            <b>{classicalLen} bytes</b> classical secp256k1
+          </div>
+          <Ink sig={classical} width={W} height={70} step={step} className="ink faint" />
+        </div>
+      )}
+      <div className="row">
+        <div className="label">
+          <b>{ML_DSA_87_SIGNATURE_BYTES.toLocaleString()} bytes</b> post-quantum ML-DSA-87
+        </div>
+        <Ink sig={pq} width={W} height={150} step={step} />
+      </div>
+    </div>
+  );
+}
 
-  async function loadBalance(): Promise<void> {
-    setError(null);
-    setBalances(null);
-    if (!address.trim()) {
-      setError("Enter an address first.");
+// ------------------------------------------------------------------ shared bits
+
+function Who({ a }: { a: Hex }) {
+  return (
+    <a className="who" href={`#/book/${a}`} title={`${toQor(a)}\n${a}`}>
+      {short(toQor(a))}
+    </a>
+  );
+}
+
+function Verdict({ state }: { state: "idle" | "checking" | "genuine" | "refused" | "error" }) {
+  if (state === "idle") return null;
+  const text = {
+    checking: "Asking the chain…",
+    genuine: "In their hand. The chain checked this ML-DSA-87 signature against the key registered for the signer.",
+    refused: "Not in their hand. The chain refused this signature.",
+    error: "Could not reach the chain. Try again.",
+  }[state];
+  return <p className={`verdict ${state}`}>{text}</p>;
+}
+
+function useAccount() {
+  const [acct, setAcct] = useState<Account | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  async function doConnect() {
+    setErr(null);
+    try {
+      setAcct(await connect());
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
+  return { acct, err, doConnect };
+}
+
+function ConnectBar({ acct, err, doConnect }: ReturnType<typeof useAccount>) {
+  if (acct) return <p className="connected">Connected as <code>{short(acct.qor)}</code> on qorechain-diana</p>;
+  return (
+    <div className="connect">
+      {hasQorex() ? (
+        <button className="primary" onClick={doConnect}>Connect QoreX</button>
+      ) : (
+        <p>
+          Longhand needs the <a href="https://qorechain.io/qorex" target="_blank" rel="noreferrer">QoreX wallet</a>, switched to Testnet.
+        </p>
+      )}
+      {err && <p className="error">{err}</p>}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ pages
+
+function Home() {
+  const [book, setBook] = useState<Autograph[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    readBook().then(setBook).catch((e) => setErr(String(e?.message ?? e)));
+  }, []);
+  const latest = book?.[0];
+  return (
+    <>
+      <section className="hero">
+        <h1>Autographs, written in the post-quantum hand.</h1>
+        <p className="lede">
+          A classical signature is 65 bytes. A QoreChain post-quantum signature is 4,627. Longhand asks the signer's QoreX
+          wallet for an ML-DSA-87 signature over a dedication, draws every byte of it as ink, and lets the chain itself
+          refuse any forgery.
+        </p>
+        <div className="actions">
+          <button className="primary" onClick={() => go("#/write")}>Write an autograph</button>
+          <button onClick={() => go("#/ask")}>Ask someone for one</button>
+        </div>
+        {latest && (
+          <figure className="hero-ink" onClick={() => go(`#/a/${latest.id}`)}>
+            <Ink sig={latest.pqSignature} width={960} height={190} />
+            <figcaption>
+              “{latest.note}” <span>No. {latest.id.toString()}, from <Who a={latest.signer} /> to <Who a={latest.recipient} /></span>
+            </figcaption>
+          </figure>
+        )}
+      </section>
+
+      <section>
+        <h2>From the book</h2>
+        {err && <p className="error">{err}</p>}
+        {!book && !err && <p className="muted">Reading the book from qorechain-diana…</p>}
+        {book && book.length === 0 && <p className="muted">The book is empty. Write the first autograph.</p>}
+        <div className="grid">{book?.map((a) => <Card key={a.id.toString()} a={a} />)}</div>
+      </section>
+
+      <section className="how">
+        <h2>How it works</h2>
+        <ol>
+          <li><b>The text.</b> The book contract builds one short dedication that names the signer, the recipient, the book and a serial. QoreX shows exactly that text.</li>
+          <li><b>The hand.</b> QoreX signs it with the account's ML-DSA-87 key (and its classical key). Nothing is sent yet, and nothing costs a fee.</li>
+          <li><b>The press.</b> Anyone can press the signed autograph into the book with one hybrid-signed QoreX transaction. The contract reads the signer's registered key with <code>pqcKeyStatus</code> and checks the signature with <code>pqcVerify</code>.</li>
+          <li><b>The refusal.</b> A different key, one changed letter, another recipient, another book or a second press of the same autograph: the chain says no.</li>
+        </ol>
+      </section>
+    </>
+  );
+}
+
+function Card({ a }: { a: Autograph }) {
+  return (
+    <article className="card" onClick={() => go(`#/a/${a.id}`)}>
+      <Ink sig={a.pqSignature} width={520} height={120} />
+      <p className="note">“{a.note}”</p>
+      <p className="meta">
+        No. {a.id.toString()} · <Who a={a.signer} /> → <Who a={a.recipient} />
+      </p>
+    </article>
+  );
+}
+
+function Ask() {
+  const account = useAccount();
+  const [note, setNote] = useState("");
+  const [copied, setCopied] = useState(false);
+  const link = account.acct
+    ? `${window.location.origin}${window.location.pathname}#/write?to=${account.acct.qor}${note ? `&note=${encodeURIComponent(note)}` : ""}`
+    : "";
+  return (
+    <section className="page">
+      <h1>Ask for an autograph</h1>
+      <p className="lede">Send this link to the person you admire. They open it, write in their own hand, and the autograph is yours.</p>
+      <ConnectBar {...account} />
+      {account.acct && (
+        <>
+          <label>
+            Suggest a dedication (optional)
+            <input value={note} maxLength={MAX_NOTE_BYTES} onChange={(e) => setNote(e.target.value)} placeholder="For Rajeev, who builds before Q-Day" />
+          </label>
+          <div className="linkbox">
+            <code>{link}</code>
+            <button onClick={() => navigator.clipboard.writeText(link).then(() => setCopied(true))}>{copied ? "Copied" : "Copy link"}</button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Write({ hash }: { hash: string }) {
+  const p = params(hash);
+  const account = useAccount();
+  const [to, setTo] = useState(p.get("to") ?? "");
+  const [note, setNote] = useState(p.get("note") ?? "");
+  const [serial] = useState(() => BigInt(Date.now()));
+  const [text, setText] = useState<string | null>(null);
+  const [textErr, setTextErr] = useState<string | null>(null);
+  const [keyOk, setKeyOk] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [slip, setSlip] = useState<Slip | null>(null);
+
+  const recipient = useMemo(() => {
+    try {
+      return toEvm(to);
+    } catch {
+      return null;
+    }
+  }, [to]);
+
+  useEffect(() => {
+    if (!account.acct) return;
+    keyStatus(account.acct.evm).then((k) => setKeyOk(k.registered && k.algorithmId === 1)).catch(() => setKeyOk(null));
+  }, [account.acct]);
+
+  useEffect(() => {
+    setText(null);
+    setTextErr(null);
+    if (!account.acct || !recipient || !note) return;
+    if (noteBytes(note) > MAX_NOTE_BYTES || /[\r\n]/.test(note)) {
+      setTextErr(`One line, up to ${MAX_NOTE_BYTES} bytes.`);
       return;
     }
-    setLoading(true);
+    const t = setTimeout(() => {
+      autographText(account.acct!.evm, recipient, note, serial).then(setText).catch((e) => setTextErr(String(e?.shortMessage ?? e?.message ?? e)));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [account.acct, recipient, note, serial]);
+
+  async function sign() {
+    if (!account.acct || !recipient || !text) return;
+    setBusy(true);
+    setErr(null);
     try {
-      const res = await client.rest.getAllBalances(address.trim());
-      setBalances(res.balances as Balance[]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const sig = await signText(account.acct, text);
+      const s: Slip = { s: account.acct.evm, r: recipient, n: note, k: serial.toString(), p: sig.pq, c: sig.classical };
+      const ok = await checkOnChain(s.s, s.r, s.n, BigInt(s.k), s.p);
+      if (!ok) throw new Error("QoreX signed, but the chain does not accept this signature for your registered key.");
+      setSlip(s);
+    } catch (e) {
+      setErr((e as Error).message);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   }
 
-  async function loadTokenomics(): Promise<void> {
-    setError(null);
-    setTokenomics(null);
-    setLoading(true);
+  if (slip) {
+    return <SlipView slip={slip} fresh />;
+  }
+
+  return (
+    <section className="page">
+      <h1>Write an autograph</h1>
+      <ConnectBar {...account} />
+      {account.acct && keyOk === false && (
+        <p className="error">This account has no ML-DSA-87 key registered on testnet yet. Send any QoreX transaction once (it registers the key), then come back.</p>
+      )}
+      {account.acct && (
+        <>
+          <label>
+            For (qor1… or 0x…)
+            <input value={to} onChange={(e) => setTo(e.target.value)} placeholder="qor1…" spellCheck={false} />
+          </label>
+          <label>
+            Dedication <span className="muted">{noteBytes(note)}/{MAX_NOTE_BYTES} bytes, one line</span>
+            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="To Asha, see you on the other side of Q-Day" />
+          </label>
+          {textErr && <p className="error">{textErr}</p>}
+          {text && (
+            <>
+              <p className="muted">QoreX will show you exactly this text:</p>
+              <pre className="paper">{text}</pre>
+              <button className="primary" disabled={busy || keyOk === false} onClick={sign}>
+                {busy ? "Waiting for QoreX…" : "Sign in QoreX"}
+              </button>
+            </>
+          )}
+          {err && <p className="error">{err}</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+function SlipView({ slip, fresh }: { slip: Slip; fresh?: boolean }) {
+  const account = useAccount();
+  const [state, setState] = useState<"idle" | "checking" | "genuine" | "refused" | "error">("checking");
+  const [pressedAlready, setPressedAlready] = useState<boolean | null>(null);
+  const [forged, setForged] = useState<{ n: string; p: Hex } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string; hash?: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const note = forged?.n ?? slip.n;
+  const pq = forged?.p ?? slip.p;
+  const link = `${window.location.origin}${window.location.pathname}#/slip/${encodeSlip(slip)}`;
+
+  useEffect(() => {
+    setState("checking");
+    checkOnChain(slip.s, slip.r, note, BigInt(slip.k), pq)
+      .then((ok) => setState(ok ? "genuine" : "refused"))
+      .catch(() => setState("error"));
+    alreadyPressed(slip.s, slip.r, slip.n, BigInt(slip.k)).then(setPressedAlready).catch(() => setPressedAlready(null));
+  }, [note, pq, slip]);
+
+  function forgeLetter() {
+    const n = slip.n.length > 1 ? slip.n.slice(0, -1) + (slip.n.endsWith("!") ? "?" : "!") : slip.n + "!";
+    setForged({ n, p: slip.p });
+    setResult(null);
+  }
+  function forgeByte() {
+    const i = 2 + 2 * 2000;
+    const byte = parseInt(slip.p.slice(i, i + 2), 16) ^ 0x01;
+    setForged({ n: slip.n, p: (slip.p.slice(0, i) + byte.toString(16).padStart(2, "0") + slip.p.slice(i + 2)) as Hex });
+    setResult(null);
+  }
+
+  async function press() {
+    if (!account.acct) return;
+    setBusy(true);
+    setResult(null);
     try {
-      const overview = await client.qor.getTokenomicsOverview();
-      setTokenomics(JSON.stringify(overview, null, 2));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const m = pressMessage(account.acct.qor, { signer: slip.s, recipient: slip.r, note, serial: BigInt(slip.k), pq });
+      const res = await broadcast([m]);
+      setResult({ ok: true, text: "Pressed into the book.", hash: res.txHash });
+      setPressedAlready(true);
+    } catch (e) {
+      setResult({ ok: false, text: (e as Error).message });
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   }
 
   return (
-    <main
-      style={{
-        fontFamily: "system-ui, sans-serif",
-        maxWidth: 720,
-        margin: "2rem auto",
-        padding: "0 1rem",
-        lineHeight: 1.5,
-      }}
-    >
-      <h1>QoreChain dApp</h1>
-      <p style={{ color: "#555" }}>
-        Network: <code>{client.network.name}</code> (
-        <code>{client.network.chainId ?? "n/a"}</code>) &middot; REST:{" "}
-        <code>{REST_URL}</code>
+    <section className="page">
+      <h1>{fresh ? "Signed." : "An autograph slip"}</h1>
+      <p className="lede">
+        “{note}” <span className="muted">from <Who a={slip.s} /> to <Who a={slip.r} /></span>
       </p>
+      <Compare classical={forged ? null : slip.c ?? null} pq={pq} />
+      <Verdict state={state} />
+      {forged && <p className="muted">You are looking at a forgery: {forged.n !== slip.n ? "one letter of the note was changed" : "one byte of the signature was flipped"}. <button className="link" onClick={() => setForged(null)}>Back to the real one</button></p>}
 
-      <section style={{ marginTop: "1.5rem" }}>
-        <h2>Native balance</h2>
-        <div style={{ display: "flex", gap: "0.5rem" }}>
-          <input
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder="qor1…"
-            style={{ flex: 1, padding: "0.5rem" }}
-            aria-label="QoreChain address"
-          />
-          <button onClick={loadBalance} disabled={loading}>
-            Get balance
+      <div className="actions">
+        {pressedAlready && !forged ? (
+          <p className="muted">This autograph is already in the book.</p>
+        ) : account.acct ? (
+          <button className="primary" disabled={busy} onClick={press}>
+            {busy ? "Waiting for QoreX…" : forged ? "Try to press the forgery" : "Press into the book"}
           </button>
-        </div>
-        {balances && (
-          <ul>
-            {balances.length === 0 && <li>(no balances)</li>}
-            {balances.map((b) => (
-              <li key={b.denom}>
-                {b.amount} {b.denom}
-              </li>
-            ))}
-          </ul>
+        ) : (
+          <ConnectBar {...account} />
         )}
-      </section>
-
-      <section style={{ marginTop: "1.5rem" }}>
-        <h2>Tokenomics overview</h2>
-        <button onClick={loadTokenomics} disabled={loading}>
-          Read qor_getTokenomicsOverview
-        </button>
-        {tokenomics && (
-          <pre
-            style={{
-              background: "#f5f5f5",
-              padding: "1rem",
-              overflowX: "auto",
-              borderRadius: 6,
-            }}
-          >
-            {tokenomics}
-          </pre>
+        {!forged && (
+          <button onClick={() => navigator.clipboard.writeText(link).then(() => setCopied(true))}>
+            {copied ? "Slip link copied" : "Copy slip link"}
+          </button>
         )}
-      </section>
-
-      {error && (
-        <p style={{ color: "#b00020", marginTop: "1rem" }} role="alert">
-          {error}
+      </div>
+      {result && (
+        <p className={result.ok ? "verdict genuine" : "verdict refused"}>
+          {result.text} {result.hash && <a href={explorerTx(result.hash)} target="_blank" rel="noreferrer">View the transaction</a>}
         </p>
       )}
-    </main>
+
+      <details className="lab">
+        <summary>Forgery lab</summary>
+        <p>Change the autograph and ask the chain again. Pressing a forgery sends a real transaction that the chain refuses.</p>
+        <div className="actions">
+          <button onClick={forgeLetter}>Change one letter</button>
+          <button onClick={forgeByte}>Flip one signature byte</button>
+        </div>
+      </details>
+      <p className="fine">
+        The signature covers <code>qorechain-msg-v1|qorechain-diana|</code> followed by the text, so it cannot be replayed as a transaction, in another book or on another chain.
+      </p>
+    </section>
+  );
+}
+
+function Entry({ id }: { id: bigint }) {
+  const [a, setA] = useState<Autograph | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [state, setState] = useState<"idle" | "checking" | "genuine" | "refused" | "error">("idle");
+  useEffect(() => {
+    readBook({ id }).then((x) => (x[0] ? setA(x[0]) : setErr("No autograph with that number."))).catch((e) => setErr(String(e?.message ?? e)));
+  }, [id]);
+  async function recheck() {
+    if (!a) return;
+    setState("checking");
+    try {
+      setState((await checkOnChain(a.signer, a.recipient, a.note, a.serial, a.pqSignature)) ? "genuine" : "refused");
+    } catch {
+      setState("error");
+    }
+  }
+  if (err) return <section className="page"><p className="error">{err}</p></section>;
+  if (!a) return <section className="page"><p className="muted">Opening the book…</p></section>;
+  return (
+    <section className="page">
+      <p className="eyebrow">Autograph No. {a.id.toString()}</p>
+      <h1 className="note-title">“{a.note}”</h1>
+      <p className="lede">from <Who a={a.signer} /> to <Who a={a.recipient} /></p>
+      <Ink sig={a.pqSignature} width={960} height={240} />
+      <p className="muted">{ML_DSA_87_SIGNATURE_BYTES.toLocaleString()} bytes of ML-DSA-87, drawn byte by byte. Pressed in block {a.blockNumber.toString()}.</p>
+      <div className="actions">
+        <button className="primary" onClick={recheck}>Check it on chain again</button>
+        <a className="button" href={explorerBlock(a.blockNumber)} target="_blank" rel="noreferrer">Block {a.blockNumber.toString()}</a>
+      </div>
+      <Verdict state={state} />
+    </section>
+  );
+}
+
+function BookOf({ addr }: { addr: string }) {
+  const evm = useMemo(() => {
+    try {
+      return toEvm(addr);
+    } catch {
+      return null;
+    }
+  }, [addr]);
+  const [recv, setRecv] = useState<Autograph[] | null>(null);
+  const [given, setGiven] = useState<Autograph[] | null>(null);
+  useEffect(() => {
+    if (!evm) return;
+    readBook({ recipient: evm }).then(setRecv).catch(() => setRecv([]));
+    readBook({ signer: evm }).then(setGiven).catch(() => setGiven([]));
+  }, [evm]);
+  if (!evm) return <section className="page"><p className="error">Not an address.</p></section>;
+  return (
+    <section className="page">
+      <h1>The book of {short(toQor(evm))}</h1>
+      <h2>Received</h2>
+      {!recv ? <p className="muted">Reading…</p> : recv.length === 0 ? <p className="muted">None yet.</p> : <div className="grid">{recv.map((a) => <Card key={a.id.toString()} a={a} />)}</div>}
+      <h2>Signed for others</h2>
+      {!given ? <p className="muted">Reading…</p> : given.length === 0 ? <p className="muted">None yet.</p> : <div className="grid">{given.map((a) => <Card key={a.id.toString()} a={a} />)}</div>}
+    </section>
+  );
+}
+
+// ------------------------------------------------------------------ shell
+
+export function App(): JSX.Element {
+  const hash = useRoute();
+  let page: JSX.Element;
+  try {
+    if (hash.startsWith("#/write")) page = <Write hash={hash} />;
+    else if (hash.startsWith("#/ask")) page = <Ask />;
+    else if (hash.startsWith("#/slip/")) page = <SlipView slip={decodeSlip(hash.slice("#/slip/".length))} />;
+    else if (hash.startsWith("#/a/")) page = <Entry id={BigInt(hash.slice(4))} />;
+    else if (hash.startsWith("#/book/")) page = <BookOf addr={hash.slice(7)} />;
+    else page = <Home />;
+  } catch {
+    page = <section className="page"><p className="error">That link is damaged.</p></section>;
+  }
+  return (
+    <div className="shell">
+      <header>
+        <a className="wordmark" href="#/">Longhand</a>
+        <nav>
+          <a href="#/">Book</a>
+          <a href="#/write">Write</a>
+          <a href="#/ask">Ask</a>
+        </nav>
+      </header>
+      <main>{page}</main>
+      <footer>
+        Book contract <a href={`https://explore.qore.network/address/${BOOK}`} target="_blank" rel="noreferrer"><code>{short(BOOK)}</code></a> on qorechain-diana (testnet) · MIT ·{" "}
+        <a href="https://github.com/Automationbot24x7/longhand" target="_blank" rel="noreferrer">Source</a>
+      </footer>
+    </div>
   );
 }
