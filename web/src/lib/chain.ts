@@ -1,8 +1,8 @@
 // Everything Longhand needs from QoreChain: the book contract, reads over the
 // public EVM RPC (it allows browser origins), and the hybrid-signed native
 // message QoreX sends to press an autograph.
-import { createPublicClient, defineChain, encodeFunctionData, hexToBytes, http, keccak256, type Hex } from "viem";
-import { evmToQor, msg, qorToEvm, qorechainRegistry } from "@qorechain/sdk";
+import { createPublicClient, defineChain, hexToBytes, http, keccak256, type Hex } from "viem";
+import { MSG_SEND_TYPE_URL, encodeMsgSend, evmToQor, qorToEvm } from "./lite";
 import abiJson from "./longhand-abi.json";
 
 export const abi = abiJson as any;
@@ -97,8 +97,7 @@ export async function office(): Promise<{ office: string; postageUqor: string }>
 
 /** The postage: an ordinary bank send QoreX can show in full, hybrid-signed, with the fingerprint as memo. */
 export function postageMessage(fromQor: string, officeQor: string, uqor: string) {
-  const m = msg.bank.send({ fromAddress: fromQor, toAddress: officeQor, amount: [{ denom: "uqor", amount: uqor }] });
-  return { typeUrl: m.typeUrl, value: qorechainRegistry().encode(m) };
+  return { typeUrl: MSG_SEND_TYPE_URL, value: encodeMsgSend(fromQor, officeQor, "uqor", uqor) };
 }
 
 export async function askPress(body: { signer: Hex; recipient: Hex; note: string; serial: string; pq: Hex; postageTx: string }) {
@@ -138,31 +137,6 @@ export async function keyStatus(account: Hex): Promise<{ registered: boolean; al
     args: [account],
   })) as [boolean, number, Hex];
   return { registered: res[0], algorithmId: Number(res[1]) };
-}
-
-/**
- * The native message QoreX signs (secp256k1 + ML-DSA-87) to press an autograph:
- * a cross-VM call from the native lane into the EVM book. It needs no EVM window
- * and no EVM wallet. Note: the chain derives the real origin lane itself and
- * records "native", but it still validates the source_vm field against the
- * target, so a non-EVM value ("cosmwasm") has to be sent.
- */
-export function pressMessage(senderQor: string, a: { signer: Hex; recipient: Hex; note: string; serial: bigint; pq: Hex }) {
-  const payload = encodeFunctionData({
-    abi,
-    functionName: "press",
-    args: [a.signer, a.recipient, a.note, a.serial, a.pq],
-  });
-  const m = msg.crossvm.crossVmCall({
-    sender: senderQor,
-    sourceVm: "cosmwasm",
-    targetVm: "evm",
-    targetContract: BOOK,
-    payload: hexToBytes(payload),
-    funds: [],
-    async: false,
-  });
-  return { typeUrl: m.typeUrl, value: qorechainRegistry().encode(m) };
 }
 
 type Stored = { signer: Hex; recipient: Hex; serial: bigint; blockNumber: bigint; signatureHash: Hex; signatureData: Hex; note: string };

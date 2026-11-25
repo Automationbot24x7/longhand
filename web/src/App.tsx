@@ -26,7 +26,7 @@ import {
   type Autograph,
 } from "./lib/chain";
 import { broadcast, connect, hasQorex, signText, type Account } from "./lib/qorex";
-import { inkStrokes } from "./lib/ink";
+import { inkPage } from "./lib/ink";
 
 // ------------------------------------------------------------------ routing
 
@@ -67,37 +67,37 @@ function decodeSlip(code: string): Slip {
 
 // ------------------------------------------------------------------ ink
 
-function Ink({ sig, width, height, step, className }: { sig: Hex; width: number; height: number; step?: number; className?: string }) {
-  const strokes = useMemo(() => inkStrokes(sig, { width, height, step }), [sig, width, height, step]);
+function Ink({ sig, perLine, detail, className, rows }: { sig: Hex; perLine?: number; detail?: number; className?: string; rows?: number }) {
+  const page = useMemo(() => inkPage(sig, { perLine, detail }), [sig, perLine, detail]);
+  // `rows` fixes the page height (in lines), so two signatures share one scale.
+  const height = rows ? 28 + rows * 15 : page.height;
   return (
-    <svg className={className ?? "ink"} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Signature drawn from its bytes">
-      {strokes.map((s, i) => (
-        <path key={i} d={s.d} strokeWidth={s.w} />
+    <svg className={className ?? "ink"} viewBox={`0 0 ${page.width} ${height}`} role="img" aria-label="Signature bytes written as cursive">
+      {page.lines.map((l, i) => (
+        <path key={i} d={l.d} strokeWidth={l.w} />
       ))}
     </svg>
   );
 }
 
-/** Both signatures at the same scale per byte, so the lengths are honest. */
+/** Both signatures in the same hand at the same size, so the lengths are honest. */
 function Compare({ classical, pq }: { classical: Hex | null; pq: Hex }) {
-  const W = 960;
-  const step = (W - 24) / ML_DSA_87_SIGNATURE_BYTES;
   const classicalLen = classical ? (classical.length - 2) / 2 : CLASSICAL_SIGNATURE_BYTES;
   return (
     <div className="compare">
       {classical && (
         <div className="row">
           <div className="label">
-            <b>{classicalLen} bytes</b> classical secp256k1
+            <b>{classicalLen} bytes</b> classical secp256k1: one short word
           </div>
-          <Ink sig={classical} width={W} height={70} step={step} className="ink faint" />
+          <Ink sig={classical} rows={1} />
         </div>
       )}
       <div className="row">
         <div className="label">
-          <b>{ML_DSA_87_SIGNATURE_BYTES.toLocaleString()} bytes</b> post-quantum ML-DSA-87
+          <b>{ML_DSA_87_SIGNATURE_BYTES.toLocaleString()} bytes</b> post-quantum ML-DSA-87: a page
         </div>
-        <Ink sig={pq} width={W} height={150} step={step} />
+        <Ink sig={pq} />
       </div>
     </div>
   );
@@ -189,7 +189,7 @@ function Home() {
         </div>
         {latest && (
           <figure className="hero-ink" onClick={() => go(`#/a/${latest.id}`)}>
-            <Ink sig={latest.pqSignature} width={960} height={190} />
+            <Ink sig={latest.pqSignature} />
             <figcaption>
               “{latest.note}” <span>No. {latest.id.toString()}, from <Who a={latest.signer} /> to <Who a={latest.recipient} /></span>
             </figcaption>
@@ -222,7 +222,7 @@ function Home() {
 function Card({ a }: { a: Autograph }) {
   return (
     <article className="card" onClick={() => go(`#/a/${a.id}`)}>
-      <Ink sig={a.pqSignature} width={520} height={120} />
+      <Ink sig={a.pqSignature} detail={3} />
       <p className="note">“{a.note}”</p>
       <p className="meta">
         No. {a.id.toString()} · <Who a={a.signer} /> → <Who a={a.recipient} />
@@ -486,7 +486,7 @@ function Entry({ id }: { id: bigint }) {
       <p className="eyebrow">Autograph No. {a.id.toString()}</p>
       <h1 className="note-title">“{a.note}”</h1>
       <p className="lede">from <Who a={a.signer} /> to <Who a={a.recipient} /></p>
-      <Ink sig={a.pqSignature} width={960} height={240} />
+      <Ink sig={a.pqSignature} />
       <p className="muted">{ML_DSA_87_SIGNATURE_BYTES.toLocaleString()} bytes of ML-DSA-87, drawn byte by byte. Pressed in block {a.blockNumber.toString()}.</p>
       <div className="actions">
         <button className="primary" onClick={recheck}>Check it on chain again</button>
