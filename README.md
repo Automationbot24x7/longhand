@@ -6,7 +6,9 @@ A classical signature is 64 or 65 bytes. A QoreChain post-quantum signature (ML-
 
 Built for **Build Before Q-Day, the QoreChain Developer Fest** (category: Quantum Pass).
 
-- Run it locally (see below); the app needs the QoreX wallet switched to Testnet.
+- Live app: https://automationbot24x7.github.io/longhand/ (testnet; needs the QoreX wallet switched to Testnet)
+- Video: https://youtu.be/RAfovRq3k7A
+- Press office (relay): https://longhand-press.rajeev-bhandari87.workers.dev/office
 - Book contract: `0xd4c62baf1c4873aef8937d5a4a792bb43df04adb` on `qorechain-diana` (EVM chain id 9800)
 
 ## How it works
@@ -84,6 +86,10 @@ Live scripts (testnet, need a funded testnet account in `contracts/.env`): `scri
 ## Credits
 
 Built during the fest (from 24 November 2026) on QoreChain's kits: `create-qorechain-dapp` (hardhat and fullstack-web templates), `@qorechain/sdk` (accounts, ML-DSA-87 keys, hybrid signing, cross-VM and bank messages), `@qorechain/evm` (chain definition and precompile ABI), the QoreSign message format (`qorechain-msg-v1`) and the QoreX wallet. Also: viem, React, Vite, Hardhat 3, Wrangler, `@scure/base`, and the Google Fonts Fraunces, Inter Tight and JetBrains Mono.
+
+## How AI was used
+
+See [AI_USAGE.md](AI_USAGE.md).
 
 ## Licence
 
