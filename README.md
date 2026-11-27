@@ -6,7 +6,7 @@ A classical signature is 64 or 65 bytes. A QoreChain post-quantum signature (ML-
 
 Built for **Build Before Q-Day, the QoreChain Developer Fest** (category: Quantum Pass).
 
-- Live app: https://automationbot24x7.github.io/longhand/ (testnet, needs the QoreX wallet switched to Testnet)
+- Run it locally (see below); the app needs the QoreX wallet switched to Testnet.
 - Book contract: `0xd4c62baf1c4873aef8937d5a4a792bb43df04adb` on `qorechain-diana` (EVM chain id 9800)
 
 ## How it works
