@@ -31,5 +31,12 @@ const postage = await new EthNativeSigner(dev, { signMode: "hybrid", rest: net.e
 } as any);
 c.disconnect();
 console.log("postage", postage.transactionHash);
-const out = await handlePress({ signer: dev.evm as Hex, recipient: friend.evm as Hex, note, serial: serial.toString(), pq, postageTx: postage.transactionHash }, officeM);
-console.log(out.status, JSON.stringify(out.body));
+const req = { signer: dev.evm as Hex, recipient: friend.evm as Hex, note, serial: serial.toString(), pq, postageTx: postage.transactionHash };
+const live = process.argv.find((a) => a.startsWith("--live="))?.slice(7);
+if (live) {
+  const r = await fetch(`${live}/press`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req) });
+  console.log("live", r.status, await r.text());
+} else {
+  const out = await handlePress(req, officeM);
+  console.log(out.status, JSON.stringify(out.body));
+}
